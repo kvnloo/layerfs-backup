@@ -48,6 +48,11 @@ pub fn merge3(base: &str, ours: &str, theirs: &str, labels: [&str; 2]) -> TextMe
         lines: 0,
     };
     let mut hunks = Vec::new();
+    // Labels are written verbatim and can span multiple output lines.
+    let label_breaks = labels
+        .iter()
+        .map(|s| s.matches('\n').count())
+        .sum::<usize>();
     let (mut bi, mut oi, mut ti) = (0, 0, 0);
     let mut chunk = |out: &mut Output, (bi, oi, ti): (usize, usize, usize), (be, oe, te)| {
         let (cb, co, ct): (&[&str], &[&str], &[&str]) = (&b[bi..be], &o[oi..oe], &t[ti..te]);
@@ -71,6 +76,7 @@ pub fn merge3(base: &str, ours: &str, theirs: &str, labels: [&str; 2]) -> TextMe
             out.push(&[SEPARATOR]);
             out.extend(ct);
             out.push(&[CLOSE, labels[1]]);
+            out.lines += label_breaks;
         }
     };
     for k in 0..b.len() {

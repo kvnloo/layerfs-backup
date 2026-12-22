@@ -273,6 +273,8 @@ folder.
 
 `merge3` is a three-way line merge ([`text.rs`](../../../../core/crates/layerfs-content/src/merge/decide/text.rs)). Base lines
 matched on both sides (`match_lines`) split the texts into chunks.
+Marker labels are copied verbatim. Each LF in either label counts toward
+the opening line of every subsequent hunk.
 
 ```text
  chunk changed on one side      -> that side's lines
