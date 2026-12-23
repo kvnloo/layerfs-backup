@@ -28,6 +28,7 @@ pub(crate) use operations::namespace::remove;
 pub(crate) use operations::namespace::rename;
 pub(crate) use ports as port;
 
+pub(crate) use operations::file::reference;
 pub(crate) use operations::file::write;
 
 pub use base::{BaseContent, BaseRead, BaseStat, BaseView, DIRECTORY_COUNT_CAPACITY};
@@ -51,6 +52,7 @@ pub use job::plan::{MutationInputFailure, MutationPlan, MutationStage};
 pub use job::run::{JobOutcome, NamespaceJob};
 pub use list::ViewListing;
 pub use operation::{Operation, Outcome, Position, Refusal, Time, WriteData};
+pub use operations::file::read::BaseRun;
 pub use operations::file::recognize::{
     Recognition, RecognizeWork, WriteRun, RECOGNIZE_BYTES, UNMATCHED_BYTES,
 };

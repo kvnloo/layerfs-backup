@@ -1,8 +1,8 @@
 //! The piece row of one layer: lookup, put, extend and cut.
 use crate::{
     db::integer, layers::Layer, sql, Changes, LocalRead, Overlay, OverlayError, OverlayResult,
-    PayloadWrite, ReferenceRange, StatementKind, WriteClaims, CELL_BYTES, READ_REFERENCES,
-    READ_WINDOW, RUN_BYTES, WRITE_CLAIMS,
+    PayloadWrite, ReferencePiece, ReferenceRange, StatementKind, WriteClaims, CELL_BYTES,
+    READ_REFERENCES, READ_WINDOW, RUN_BYTES, WRITE_CLAIMS,
 };
 
 const CELL: u64 = CELL_BYTES as u64;
@@ -148,6 +148,24 @@ impl Overlay {
             self.write_cells(serial, layer, at, bytes(at, end), appended)?;
         }
         Ok(())
+    }
+    /// Records one reference piece of one layer inside the caller's
+    /// transaction, with no byte written: its cells become the bytes of the
+    /// piece's source as a claimed range's whole cells do. An older piece
+    /// gives up the range and keeps what it names before and after it.
+    pub(crate) fn record_piece(
+        &self,
+        serial: i64,
+        layer: &Layer,
+        piece: &ReferencePiece,
+    ) -> OverlayResult<()> {
+        let mut referenced = layer.referenced;
+        let cells = (
+            integer(piece.offset)?,
+            integer(piece.offset + piece.length)?,
+        );
+        let named = (piece.source, integer(piece.source_offset)?);
+        self.claim(serial, layer, &mut referenced, cells, named)
     }
     /// Makes cells `[from, to)` of one layer the bytes of `source` from
     /// `source_offset`. Cells of the layer inside the range are removed, so
