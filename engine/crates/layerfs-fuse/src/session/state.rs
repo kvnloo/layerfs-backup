@@ -1,6 +1,6 @@
 //! Exact per-connection custody: mount, receive loops, their owner and receipts.
 use crate::{
-    mount::{AbortWrite, MountEntry, Negotiation},
+    mount::{AbortWrite, MountEntry, Mounting, Negotiation},
     request::{Accounting, OpcodeWork},
     DispatchError, MountRequests, MountWork,
 };
@@ -9,7 +9,6 @@ use layerfs_overlay::KernelMount;
 use layerfs_vfs::ports::mount::{FailedDemands, Fence};
 use nix::errno::Errno;
 use std::{
-    any::Any,
     fmt,
     fs::File,
     io,
@@ -39,7 +38,7 @@ pub struct SessionConfig {
     /// mounted on as it is and kept at every detach and failure.
     pub adopted: bool,
     /// Who makes and removes the kernel mount.
-    pub mounting: crate::mount::Mounting,
+    pub mounting: Mounting,
     /// Daemon identity recorded as the mount owner, never the command identity.
     pub owner_uid: u32,
     pub owner_gid: u32,
@@ -69,7 +68,7 @@ pub struct KernelSession {
     /// An adopted directory, which no path of this session removes.
     pub(super) adopted: bool,
     /// Who removes the kernel mount: every detach of this session uses it.
-    pub(super) mounting: crate::mount::Mounting,
+    pub(super) mounting: Mounting,
     /// The one removal attempt after a known detach, including its original error.
     pub(super) removed: Option<io::Result<()>>,
     pub(super) queue: MountRequests,
@@ -82,8 +81,8 @@ pub struct KernelSession {
     pub(super) abort: Option<File>,
     /// That write's original result, readable by observers.
     pub(super) aborted: Arc<OnceLock<AbortWrite>>,
-    /// The one plain detach of forced teardown.
-    pub(super) forced_detach: DetachAttempt,
+    /// True once forced abort/stop has been attempted on this connection.
+    pub(super) forced_attempted: bool,
     pub(super) monitor: Option<SessionMonitor>,
     pub(super) owner: Option<JoinHandle<SessionOutcome>>,
     pub(super) watcher: Option<JoinHandle<()>>,
@@ -110,28 +109,11 @@ pub struct SessionFacts {
     /// The one abort write of forced teardown, once it was made.
     pub aborted: Option<AbortWrite>,
 }
-/// Forced teardown refused before any effect.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ForceRefusal {
-    /// No abort control was bound to this connection at attach.
-    AbortUnavailable,
-    /// Already detached, or its one abort write was already made.
-    NotServing,
-}
-/// The one plain detach attempt of forced teardown; none follows it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DetachAttempt {
-    NotAttempted,
-    Detached,
-    /// The original errno. `EBUSY` here is aborted and still mounted, never
-    /// the reversible answer of a normal probe.
-    Failed(Errno),
-}
 /// The effects forced teardown had on this connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Forced {
-    pub abort: AbortWrite,
-    pub detach: DetachAttempt,
+    /// Result of the one abort write, or `None` when no `fusectl` control was bound.
+    pub abort: Option<AbortWrite>,
     /// Admitted requests ended by one terminal reply; see `Fence`.
     pub terminal_replies: u64,
 }
@@ -141,6 +123,13 @@ impl KernelSession {
     }
     pub fn directory(&self) -> &Path {
         &self.directory
+    }
+    pub const fn mounting(&self) -> Mounting {
+        self.mounting
+    }
+    /// Whether `/proc/self/mountinfo` still lists this product's mount at `directory`.
+    pub fn is_ours_mounted(&self) -> io::Result<bool> {
+        crate::mount::is_ours_mounted(&self.directory)
     }
     /// Recorded inside the completed handshake; absent only on a failed attach.
     pub fn negotiation(&self) -> Option<&Negotiation> {
@@ -201,11 +190,10 @@ impl KernelSession {
     pub(super) fn is_detached(&self) -> bool {
         self.detached.load(Ordering::Acquire)
     }
-    /// Present once the abort write was made, whatever it returned.
+    /// Present once forced abort/stop was attempted on this connection.
     pub(super) fn forced(&self) -> Option<Forced> {
-        self.aborted.get().map(|abort| Forced {
-            abort: *abort,
-            detach: self.forced_detach,
+        self.forced_attempted.then(|| Forced {
+            abort: self.aborted.get().copied(),
             terminal_replies: self.fence.terminal_replies(),
         })
     }
@@ -284,8 +272,8 @@ pub enum AttachRemainder {
         directory: Option<io::Error>,
         lane: Option<DispatchError>,
     },
-    /// Detach, join or request drain is not established; all handles are kept.
-    Retained(Box<Undrained>),
+    /// Lazy detach left this product's mount in `/proc/self/mountinfo`.
+    StillMounted(Box<StillMounted>),
     /// The `fusermount3` helper answered no device and a mount it may have
     /// made is not known gone (see the cause); no connection of this
     /// attempt exists to detach, and its directory is kept.
@@ -311,71 +299,120 @@ impl std::error::Error for AttachFailure {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DrainStage {
-    /// Detach is not known; drain was refused before any wait.
-    Detach,
-    /// Not every created receive loop is known joined.
-    Join,
-    /// The session owner or admission watcher did not return normally.
-    Owner,
-    /// Received, running or retained request ownership remains.
-    Requests,
-    /// This mount's request owner refused its release.
-    Lane,
-}
-/// The connection stays owned with its exact stopping stage; a later drain call
-/// observes the same predicate again and replays no syscall.
-pub struct Undrained {
+/// Returned when forced teardown attempted abort and lazy detach, yet
+/// `/proc/self/mountinfo` still lists this product's mount at `directory`.
+pub struct StillMounted {
     pub session: KernelSession,
-    pub stage: DrainStage,
-    pub loops: Option<SessionSnapshot>,
-    pub work: Option<MountWork>,
-    pub lane: Option<DispatchError>,
-    /// Original panic payload of the owner or watcher thread.
-    pub panic: Option<Box<dyn Any + Send>>,
-    /// Present once forced teardown made its abort write.
+    pub mounting: Mounting,
+    pub directory: PathBuf,
+    pub detach_error: Option<Errno>,
     pub forced: Option<Forced>,
-    /// The mount's failed base demands as recorded at the stop.
-    pub failed_demands: FailedDemands,
 }
-impl fmt::Debug for Undrained {
+impl StillMounted {
+    /// Manual shell command for an operator to clear the stubborn mount.
+    pub fn manual_hint(&self) -> String {
+        match self.mounting {
+            Mounting::Direct => format!("umount -l {}", self.directory.display()),
+            Mounting::User => format!("fusermount3 -uz {}", self.directory.display()),
+        }
+    }
+}
+impl fmt::Debug for StillMounted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Undrained")
-            .field("stage", &self.stage)
-            .field("loops", &self.loops)
-            .field("work", &self.work)
-            .field("lane", &self.lane)
-            .field("panicked", &self.panic.is_some())
+        f.debug_struct("StillMounted")
+            .field("mounting", &self.mounting)
+            .field("directory", &self.directory)
+            .field("detach_error", &self.detach_error)
             .field("forced", &self.forced)
-            .field("failed_demands", &self.failed_demands)
-            .field("session", &self.session)
+            .finish_non_exhaustive()
+    }
+}
+impl fmt::Display for StillMounted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.detach_error {
+            Some(errno) => write!(
+                f,
+                "mount point {} is still mounted after forced abort and lazy detach ({errno}); \
+                 detach manually with `{}`",
+                self.directory.display(),
+                self.manual_hint()
+            ),
+            None => write!(
+                f,
+                "mount point {} is still mounted after forced abort and lazy detach; \
+                 detach manually with `{}`",
+                self.directory.display(),
+                self.manual_hint()
+            ),
+        }
+    }
+}
+
+/// Handles for a detached session whose receive loops or requests did not
+/// finish within `drain_wait`; finished asynchronously by a cleanup thread.
+pub struct PendingCleanup {
+    pub(super) owner: Option<JoinHandle<SessionOutcome>>,
+    pub(super) watcher: Option<JoinHandle<()>>,
+    pub(super) queue: MountRequests,
+    pub(super) directory: PathBuf,
+    pub(super) adopted: bool,
+    pub(super) removed_ok: bool,
+}
+impl PendingCleanup {
+    /// Joins remaining session threads, finishes the request lane and removes
+    /// any remaining private mount directory once blocked workers finish.
+    pub fn finish(mut self) {
+        if let Some(owner) = self.owner.take() {
+            let _ = owner.join();
+        }
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
+        let _ = self.queue.finish();
+        if !self.adopted && !self.removed_ok {
+            let _ = std::fs::remove_dir(&self.directory);
+        }
+    }
+}
+impl fmt::Debug for PendingCleanup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingCleanup")
+            .field("directory", &self.directory)
+            .field("owner_pending", &self.owner.is_some())
+            .field("watcher_pending", &self.watcher.is_some())
             .finish()
     }
 }
-/// Connection-drained receipt: detached, every created loop joined, no request
-/// or receive unit left and the request owner released. It is necessary for terminal
-/// unmount and never sufficient: engine, Store and control owners are separate.
+
+/// Connection-drained receipt: the mount is detached from the kernel mount
+/// table; when `pending` is `None`, every created loop joined and the request
+/// owner was released synchronously.
 #[derive(Debug)]
 pub struct Drained {
     pub mount: KernelMount,
     pub directory: PathBuf,
-    /// Original loop/cleanup outcomes; absent when no loop was ever created.
+    /// Original loop/cleanup outcomes; absent when no loop was ever created or
+    /// when background cleanup took ownership via `pending`.
     pub outcome: Option<SessionOutcome>,
     pub work: MountWork,
     pub opcodes: OpcodeWork,
     /// The one removal attempt of the now unmounted directory; `Ok` with
     /// no attempt for an adopted directory, which is kept.
     pub removed: io::Result<()>,
-    /// Present when forced teardown drained this connection.
+    /// Present when forced abort/stop ran on this connection.
     pub forced: Option<Forced>,
     /// Requests of this mount that ended on a failed base demand: the count
     /// with the first and the most recent original cause.
     pub failed_demands: FailedDemands,
+    /// Present only when a worker remained blocked past `drain_wait` after a
+    /// verified detach; the daemon hands this to a background cleanup thread.
+    pub pending: Option<PendingCleanup>,
 }
 impl Drained {
-    /// Joined is disposal; clean additionally requires successful loops.
+    /// Joined is disposal; clean additionally requires successful synchronous loops.
     pub fn clean(&self) -> bool {
-        self.removed.is_ok() && self.outcome.as_ref().is_none_or(SessionOutcome::is_clean)
+        self.pending.is_none()
+            && self.removed.is_ok()
+            && self.outcome.as_ref().is_none_or(SessionOutcome::is_clean)
     }
 }

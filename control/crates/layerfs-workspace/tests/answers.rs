@@ -562,11 +562,11 @@ fn a_held_mount_names_the_forced_unmount() {
     );
 }
 
-/// The same refusal over FUSE: the kernel refuses a forced detach while the
-/// holder lives, and a forced attempt without an abort control keeps the
-/// Workspace retained, so no fix names `--force`.
+/// The same refusal over Linux FUSE (`nfs == false`): abort + lazy detach ends
+/// the Workspace while leaving the holder running, so the fix names `--discard --force`
+/// and never claims a forced unmount cannot end the Workspace.
 #[test]
-fn a_held_fuse_mount_names_no_forced_unmount() {
+fn a_held_fuse_mount_names_the_forced_unmount() {
     use layerfs_protocol::sdk::SdkRefusal;
     let held = SdkRefusal {
         code: "Busy".to_owned(),
@@ -576,28 +576,40 @@ fn a_held_fuse_mount_names_no_forced_unmount() {
     let kept = unmount_fix(held.clone(), "box:w", false, false);
     assert_eq!(
         kept.detail.get_text("fix"),
-        Some(
-            "layerfs workspace commit box:w # keeps the changes; once that process has \
-             stopped: layerfs workspace unmount box:w"
-        )
+        Some("layerfs workspace commit box:w && layerfs workspace unmount box:w --discard --force")
     );
-    assert_eq!(
-        kept.message,
-        format!(
-            "{}; stop the process that holds the mount (an open file, a shell in its folder), \
-             then unmount again: a forced unmount cannot end the Workspace while it runs",
-            held.message
-        )
+    assert!(
+        !kept
+            .message
+            .contains("a forced unmount cannot end the Workspace while it runs"),
+        "{}",
+        kept.message
     );
+    assert!(kept.message.contains("leaves the holding process running"));
     let discarded = unmount_fix(held, "box:w", true, false);
     assert_eq!(
         discarded.detail.get_text("fix"),
-        Some("layerfs workspace unmount box:w --discard # once that process has stopped")
+        Some("layerfs workspace unmount box:w --discard --force")
     );
     assert_eq!(discarded.message, kept.message);
-    for refusal in [&kept, &discarded] {
-        assert!(!refusal.detail.get_text("fix").unwrap().contains("--force"));
-    }
+}
+
+#[test]
+fn a_still_mounted_refusal_adds_manual_detach_fix() {
+    use layerfs_protocol::sdk::SdkRefusal;
+    let still = SdkRefusal {
+        code: "Failed".to_owned(),
+        message: "mount point /tmp/m is still mounted after forced abort and lazy detach; \
+                  detach manually with `umount -l /tmp/m`"
+            .to_owned(),
+        detail: SdkValue::map([("phase", SdkValue::text("unmount:still_mounted"))]),
+    };
+    let fixed = unmount_fix(still, "box:w", true, false);
+    assert!(fixed.message.contains("still mounted"));
+    assert!(fixed.message.contains("umount -l"));
+    let fix = fixed.detail.get_text("fix").expect("still_mounted fix");
+    assert!(fix.contains("layerfs workspace unmount box:w --discard --force"));
+    assert!(fix.contains("umount -l") && fix.contains("fusermount3 -uz"));
 }
 
 fn refused_commit(

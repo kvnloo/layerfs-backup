@@ -244,12 +244,9 @@ fn an_uncertain_commit_outcome_is_workspace_activity_with_no_fix_reason() {
     assert!(uncertain.is_err(), "the Commit was settled");
     drop(uncertain);
     assert_eq!(harness.status(token).activity, Activity::Uncertain);
-    // the issue's step 3: the old doctor's fix is refused
+    // Normal discard unmount over uncertain Commit custody is still refused
+    // so the Workspace remains in `Activity::Uncertain` for the doctor check.
     assert!(harness.try_unmount(token).is_err(), "discard over custody");
-    assert!(
-        harness.try_force(token, false).is_err(),
-        "force over custody"
-    );
 
     let id = layerfs_store_service::lookup::hex(
         &WorkspaceId::from_authority([TAG; 32]).unwrap().to_bytes(),
@@ -286,9 +283,21 @@ fn an_uncertain_commit_outcome_is_workspace_activity_with_no_fix_reason() {
     assert_eq!(server.join().unwrap(), 2);
     println!("DOCTOR_747 activity=uncertain check=workspace.activity no_fix_reason=true remedy=none rollup=error");
 
-    // clean up: give up custody, so the mount and the owner can end
-    let _ = harness.try_force(token, true);
-    harness.stop_retained();
+    // clean up (#469): ForceUnmount relinquishes unknown custody directly
+    // (preserving CommitKnowledge::Unknown) without requiring relinquish_unknown.
+    let closed = harness
+        .try_force(token, false)
+        .expect("force unmount over uncertain Commit custody succeeds without force:custody");
+    assert!(
+        matches!(
+            closed.reply,
+            layerfs_protocol::daemon::Reply::ForceUnmounted(ref done)
+                if done.outcome.facts.commit == layerfs_protocol::daemon::CommitKnowledge::Unknown
+        ),
+        "expected ForceUnmounted with CommitKnowledge::Unknown, got {:?}",
+        closed.reply
+    );
+    harness.stop();
     drop(installed);
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&kernel.directory);

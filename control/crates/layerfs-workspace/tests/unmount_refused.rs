@@ -398,11 +398,11 @@ fn a_refusal_before_any_effect_leaves_the_workspace_usable() {
 /// resolves the custody and a later discarding unmount must reach it.
 #[test]
 fn a_custody_refusal_leaves_the_next_call_reaching_the_daemon() {
-    for (phase, force, first) in [
-        ("admission", false, "unmount"),
-        ("force:custody", true, "force"),
+    for (code, phase, force, first) in [
+        (ControlCode::Unknown, "admission", false, "unmount"),
+        (ControlCode::Failed, "unmount:still_mounted", true, "force"),
     ] {
-        let (home, sent) = mounted(ControlCode::Unknown, phase);
+        let (home, sent) = mounted(code, phase);
         let refused = dispatch::call(
             host(&home),
             Call::Unmount {
@@ -412,9 +412,10 @@ fn a_custody_refusal_leaves_the_next_call_reaching_the_daemon() {
             },
         );
         // the daemon's own answer, as it came
+        let expected_code = format!("{code:?}");
         assert_eq!(
             phase_of(&refused),
-            ("Unknown".to_owned(), Some(phase.to_owned())),
+            (expected_code, Some(phase.to_owned())),
             "{refused:?}"
         );
         let committed = commit(&home, false);

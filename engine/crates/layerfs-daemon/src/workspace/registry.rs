@@ -314,33 +314,6 @@ impl Service {
         // Their last producer handle returns its kept ordinals (#768).
         self.store.close_workspaces(workspaces);
     }
-    #[cfg(target_os = "linux")]
-    pub(crate) fn retain_panicked_kernel(
-        &self,
-        token: WorkspaceToken,
-        mut kept: super::fuse::dispatcher::Kept,
-    ) {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(binding) = bound_mut(&mut entries, token) else {
-            return;
-        };
-        if let Kernel::Leaving(leaving) = &binding.kernel {
-            if kept.ready.is_none() {
-                kept.ready = Some(leaving.ready.clone());
-            }
-            if kept.observer.is_none() {
-                kept.observer = Some(leaving.observer.clone());
-            }
-        }
-        binding.kernel = Kernel::Retained(Box::new(kept));
-        let activity = if binding.published.is_some() {
-            Activity::LocalFailure
-        } else {
-            Activity::Uncertain
-        };
-        binding.enter(activity);
-        binding.epoch = binding.epoch.saturating_add(1);
-    }
 
     pub(super) fn guard_custody<T>(&self, token: WorkspaceToken, run: impl FnOnce() -> T) -> T {
         let mut custody = CustodyGuard::arm(self, token);
@@ -358,24 +331,8 @@ impl Service {
         };
         #[cfg(target_os = "linux")]
         if matches!(binding.kernel, Kernel::Leaving(_)) {
-            let Kernel::Leaving(leaving) =
-                std::mem::replace(&mut binding.kernel, Kernel::Attaching)
-            else {
-                unreachable!();
-            };
-            let stage = if matches!(leaving.phase, MountPhase::Draining) {
-                TeardownStage::Close
-            } else {
-                TeardownStage::Detach
-            };
-            binding.kernel = Kernel::Retained(Box::new(super::fuse::dispatcher::Kept {
-                ready: Some(leaving.ready),
-                stage,
-                detail: "teardown panicked".into(),
-                observer: Some(leaving.observer),
-                evidence: super::fuse::dispatcher::Evidence::Other(Box::new("teardown panicked")),
-                forced: None,
-            }));
+            binding.kernel = Kernel::Unattached;
+            binding.target = None;
         }
         if matches!(binding.kernel, Kernel::ExportLeaving(_)) {
             let Kernel::ExportLeaving(leaving) =
@@ -468,13 +425,7 @@ pub(super) fn idle(value: &Binding) -> Result<(), Failure> {
 /// The admission a kernel Attach needs: no retained custody, no admitted
 /// operation and no kernel connection. A second Attach is refused here,
 /// with no side effect.
-pub(super) fn attachable(token: WorkspaceToken, value: &Binding) -> Result<(), Failure> {
-    #[cfg(target_os = "linux")]
-    if let Kernel::Retained(kept) = &value.kernel {
-        return Err(Failure::Retained(Box::new(kept.custody(token))));
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = token;
+pub(super) fn attachable(_token: WorkspaceToken, value: &Binding) -> Result<(), Failure> {
     if let Some(cause) = value.broken() {
         return Err(broken(cause));
     }

@@ -294,7 +294,9 @@ pub fn settle(dir: &Path, sandbox: &str, workspace: Option<&str>, force: bool) -
     }
     let grace = Duration::from_millis(GRACE_MS as u64);
     for (file, _) in &live {
-        cancel(dir, sandbox, file, grace)?;
+        if cancel(dir, sandbox, file, grace)? == Outcome::Unknown {
+            return Err(refused("Unknown", "command cancel was not confirmed"));
+        }
     }
     Ok(())
 }

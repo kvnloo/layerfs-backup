@@ -146,6 +146,18 @@ pub fn sandbox(host: &Host) -> Result<Arc<SandboxState>, SdkRefusal> {
     daemon(host, &host.store)
 }
 
+/// [`sandbox`], reopening the daemon without running `refresh_within` when
+/// not yet cached. Forced unmount uses this so an active Commit holding the
+/// overlay lock cannot block before `ForceUnmount` reaches daemon admission.
+pub fn sandbox_unrefreshed(host: &Host) -> Result<Arc<SandboxState>, SdkRefusal> {
+    daemon_within_mode(
+        host,
+        &host.store,
+        crate::route::daemon::channel::pool::ADMISSION_WAIT,
+        false,
+    )
+}
+
 /// The daemon of Store `store` in the Sandbox `host` names ([`sandbox`]).
 pub fn daemon(host: &Host, store: &str) -> Result<Arc<SandboxState>, SdkRefusal> {
     daemon_within(
@@ -161,6 +173,15 @@ fn daemon_within(
     store: &str,
     wait: std::time::Duration,
 ) -> Result<Arc<SandboxState>, SdkRefusal> {
+    daemon_within_mode(host, store, wait, true)
+}
+
+fn daemon_within_mode(
+    host: &Host,
+    store: &str,
+    wait: std::time::Duration,
+    should_refresh: bool,
+) -> Result<Arc<SandboxState>, SdkRefusal> {
     let key = (
         crate::record::discovery::sandbox_dir(host)?,
         store.to_owned(),
@@ -168,7 +189,11 @@ fn daemon_within(
     match known(&key)? {
         Some(state) => Ok(state),
         None => {
-            let state = crate::record::discovery::reopen(host, store, wait)?;
+            let state = if should_refresh {
+                crate::record::discovery::reopen(host, store, wait)?
+            } else {
+                crate::record::discovery::reopen_unrefreshed(host, store, wait)?
+            };
             lock(&SANDBOXES)?.insert(key, state.clone());
             Ok(state)
         }

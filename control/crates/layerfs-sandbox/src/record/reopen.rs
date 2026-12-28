@@ -579,3 +579,40 @@ impl RecordedDaemon {
         }
     }
 }
+
+/// Borrows a daemon control connection and attaches a deadline fence for one
+/// bounded RPC probe (`discovery::refresh_except_within`).
+pub(crate) fn lend_fenced<'a>(
+    controls: &'a crate::route::daemon::channel::pool::Controls,
+    deadline: std::time::Instant,
+) -> Result<(
+    crate::route::daemon::channel::pool::Lease<'a>,
+    crate::route::daemon::channel::fence::Fence,
+)> {
+    let expired = || {
+        refused(
+            "Busy",
+            "status refresh deadline expired before probing the Sandbox's daemon",
+        )
+    };
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(expired());
+    }
+    let control = controls.lend_within(remaining)?;
+    if std::time::Instant::now() >= deadline {
+        return Err(expired());
+    }
+    let handle = control.close_handle().map_err(failed)?;
+    let fence = crate::route::daemon::channel::fence::Fence::channel(handle, deadline).map_err(
+        |error| {
+            refused(
+                "Unavailable",
+                format!(
+                    "the Sandbox's daemon connection could not be fenced ({error}); nothing was sent"
+                ),
+            )
+        },
+    )?;
+    Ok((control, fence))
+}

@@ -7,5 +7,7 @@ pub mod serve;
 pub mod timings;
 /// A mount's turn on its Sandbox's folder.
 mod turn;
+/// Workspace unmount: normal and forced teardown on a Sandbox's daemon.
+mod unmount;
 /// Workspace answers as the JavaScript SDK shows them.
 pub mod values;

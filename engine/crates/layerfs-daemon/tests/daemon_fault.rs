@@ -206,20 +206,20 @@ fn commit_panic_clears_committing_and_allows_force_unmount() {
         "registry entry must not remain Committing after Commit panic"
     );
 
-    // An unattached entry with Uncertain custody refuses ForceUnmount as Unknown
-    // (never Busy "Workspace control operation active", #538 item 4).
+    // #469: ForceUnmount never refuses with `force:custody`; an unattached
+    // Uncertain entry closes directly and preserves `CommitKnowledge::Unknown`.
     let forced = fixture
         .service
         .execute_control(&Request::ForceUnmount {
             token,
             relinquish_unknown: true,
         })
-        .expect_err("unattached Uncertain entry refuses ForceUnmount with Unknown, not Busy");
-    assert!(
-        matches!(&forced, Failure::Kernel(k) if k.code == ControlCode::Unknown),
-        "expected Unknown refusal, got: {forced:?}"
+        .expect("unattached Uncertain entry must succeed ForceUnmount without force:custody");
+    assert_eq!(
+        forced.reply,
+        Reply::UnmountedWithCommit(token, layerfs_protocol::daemon::CommitKnowledge::Unknown)
     );
-    assert!(overlay.exists());
+    assert!(!overlay.exists());
     fixture.cleanup();
 }
 
@@ -302,38 +302,18 @@ fn post_publish_commit_panic_clears_committing_and_allows_force_unmount() {
         "expected Custody(Unknown) carrying published Commit evidence, got: {retry_commit:?}"
     );
 
+    // #469: ForceUnmount never refuses with `force:custody`; it closes the
+    // unattached LocalFailure entry directly while preserving the original
+    // publication in `UnmountedWithCommit`.
     let forced = fixture
         .service
         .execute_control(&Request::ForceUnmount {
             token,
             relinquish_unknown: false,
         })
-        .expect_err("unattached LocalFailure entry refuses ForceUnmount with Unknown, not Busy");
-    assert!(
-        matches!(&forced, Failure::Kernel(k) if k.code == ControlCode::Unknown),
-        "expected Unknown refusal, got: {forced:?}"
-    );
-    // A subsequent overlay failure permits discard, but cannot erase the
-    // publication that the original forced request had to leave in place.
-    let op = fixture.service.operation(token).unwrap();
-    op.overlay()
-        .call(
-            op.workspace().route(),
-            layerfs_daemon::ServiceClass::General,
-            None,
-            |_| -> Result<(), layerfs_overlay::OverlayError> { panic!("broken after publish") },
-        )
-        .unwrap_err();
-    drop(op);
-    let discarded = fixture
-        .service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }))
-        .unwrap();
+        .expect("unattached LocalFailure entry must succeed ForceUnmount without force:custody");
     assert_eq!(
-        discarded.reply,
+        forced.reply,
         Reply::UnmountedWithCommit(
             token,
             layerfs_protocol::daemon::CommitKnowledge::Published(Box::new(
@@ -370,18 +350,20 @@ fn teardown_panic_clears_closing_and_allows_force_unmount() {
         "registry entry must not remain Closing after Unmount panic"
     );
 
+    // #469: ForceUnmount never refuses with `force:custody`; an unattached
+    // Uncertain entry closes directly and preserves `CommitKnowledge::Unknown`.
     let forced = fixture
         .service
         .execute_control(&Request::ForceUnmount {
             token,
             relinquish_unknown: true,
         })
-        .expect_err("unattached Uncertain entry refuses ForceUnmount with Unknown, not Busy");
-    assert!(
-        matches!(&forced, Failure::Kernel(k) if k.code == ControlCode::Unknown),
-        "expected Unknown refusal, got: {forced:?}"
+        .expect("unattached Uncertain entry must succeed ForceUnmount without force:custody");
+    assert_eq!(
+        forced.reply,
+        Reply::UnmountedWithCommit(token, layerfs_protocol::daemon::CommitKnowledge::Unknown)
     );
-    let _ = overlay;
+    assert!(!overlay.exists());
     fixture.cleanup();
 }
 

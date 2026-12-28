@@ -645,7 +645,7 @@ Node    await layerfs.workspace.unmount(workspace, { discard, force })
 | --- | --- | --- |
 | `workspace` | text | the handle `<sandbox>:<name>` that `workspace mount` answers |
 | `discard` option | bool | drop its uncommitted changes |
-| `force` option | bool | cancel its running commands and abort its connection; drops uncommitted changes, with or without `discard` |
+| `force` option | bool | abort and detach the mount, then cancel its running commands; drops uncommitted changes, with or without `discard` |
 
 | Answer | Keys |
 | --- | --- |
@@ -660,9 +660,14 @@ history stays. `--discard` drops uncommitted changes instead of refusing
 even while its file is open; one made while the unmount runs can be lost.
 A change through a memory map counts once the program syncs or unmaps it, or
 ends: while it is mapped the unmount is refused `Busy`, but one unmapped at the
-moment the unmount runs can be lost. `--force` cancels each running command first, then one abort write
-ends the connection (also after a normal unmount stalled); on the `macos-host` NFS
-route one forced client unmount takes its place. A forced unmount drops
+moment the unmount runs can be lost. `--force` sends `ForceUnmount` to the daemon
+first (on FUSE: one abort write if `fusectl` is bound, stop service, and immediate
+lazy detach `MNT_DETACH` / `fusermount3 -uz` without waiting for `quiesce`; on
+the `macos-host` NFS route: one forced client unmount), and cancels running
+commands only **after** the daemon accepts and detaches the mount: if a Commit is
+running, the daemon refuses `Busy` without killing running commands, and once the
+mount is detached any command previously blocked in mount I/O unblocks so cancel
+finishes cleanly. A forced unmount drops
 uncommitted changes as `--discard` does, with no `Dirty` refusal, whether
 or not `--discard` is given
 ([`serve.rs`](../../../../control/crates/layerfs-workspace/src/machine/serve.rs)
@@ -675,23 +680,20 @@ Closing the Workspace never resends that Commit.
 
 The machine writes `workspace/<id>.unmount` before it calls the daemon and
 records the outcome after, so a repeated unmount answers what the first one
-established without dialling again. The one exception is a record the daemon
-answered `Retained` at stage `Detach`: its export is still held and one
-forced client unmount finishes it, so `--force` may replace that record with
-a forced attempt. A forced attempt whose detach did not happen, refused
-`busy` (#538) or failed otherwise (#1230), is sent to the daemon again by
-the next call, which asks for that detach once more only when it can: a
-FUSE detach refused `busy`, on a later unmount or force; an NFS client
-unmount, on a later `--force`, when its helper answered with its own exit
-status rather than being killed at its deadline. Every `Retained` refusal's message ends with the
-custody's own words: for an NFS client unmount, what `umount` printed, and
-after a macOS kernel refusal (`Operation not permitted`) where its cause is
-logged ([NFS](../../engine/kernel-routes/nfs.md), #1243).
+established without dialling again. On NFS, a record the daemon answered
+`Retained` at stage `Detach` keeps its export held until `--force` finishes it
+(and a forced NFS client unmount answered `busy` or failed with its own exit
+status is sent again by the next `--force`; every `Retained` refusal's message
+ends with the custody's own words, and on macOS names where a kernel refusal is
+logged, [NFS](../../engine/kernel-routes/nfs.md), #1243). On FUSE, unmount never
+creates `Retained` custody: it either detaches and finishes (handing lingering
+workers to a background cleanup thread if needed), refuses unchanged, or fails
+with `unmount:still_mounted` naming a manual detach command.
 These refusals, made before anything was torn down, are
 not recorded, so the next call is sent to the daemon again: `Busy`, `Dirty`,
-`unmount:drain`, `unmount:flush`, `unmount:writeback`, and a refusal for retained Commit
-custody (`Unknown`, `detail.phase` `admission`, or `force:custody` with
-`--force`), which `workspace commit` can resolve, and the refusal of an unmount
+`unmount:drain`, `unmount:flush`, `unmount:writeback`, `unmount:still_mounted`,
+a refusal for retained Commit custody (`Unknown`, `detail.phase` `admission`),
+which `workspace commit` can resolve, and the refusal of an unmount
 without `--discard` or `--force` of a broken Workspace (`workspace:broken`), so
 its `--discard --force` reaches the daemon. Other refusals are still
 recorded and answered again, some made before any teardown among them. A
@@ -735,18 +737,18 @@ On a PostgreSQL Store the mount rows the dead daemon held stay until
 `layerfs store repair-mount-holders` clears them. It never removes a
 record of another Store, and nothing while the Store's daemon runs
 ([`discovery.rs`](../../../../control/crates/layerfs-sandbox/src/record/discovery.rs)
-`forget_orphan`). An unmount needs no open Store: a sqlite Store of an
-older format, which this build refuses to open, does not refuse it on
-either side (`store upgrade` is not needed first;
-[`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs)
-`opened_for`).
+`forget_orphan`). An unmount needs no open Store: SQLite `workspace.unmount` skips eager
+`cache::hold` (holding only the Store lease, so it never blocks behind a
+concurrent Store writer's directory `flock` and does not require `store
+upgrade` on an older format; dead-daemon reclaim opens the Store on demand;
+[`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs)).
 
 | Refusal | When |
 | --- | --- |
 | `Dirty` | uncommitted changes and no `--discard`: `changes` (the first 20 entries, as `status` lists them), `changes_count`, `pending_merge`, and a `fix` naming `workspace commit`; while a Commit runs or its merge is pending, what it holds is not listed: the message says `or more`, or that the changes could not be listed, with no `changes_count`; never for a Workspace whose daemon is gone (it is closed with its overlay) |
-| `Busy` | without `--force`, commands run (foreground or detached background descendants; `running`, the exec ids; for a named Workspace a `fix` of `layerfs workspace cancel <sandbox>:<name>`); another unmount is in progress; a process holds the mount (`detail.phase` `unmount:kernel`; the message keeps what the operating system said, without the advice macOS `umount` adds to use `diskutil`): what follows depends on the Sandbox's recorded route ([`send.rs`](../../../../control/crates/layerfs-workspace/src/route/send.rs) `held_fix`). Over NFS (`macos-host`) one forced client unmount ends the Workspace and leaves the holder running: the message says so and that it drops every uncommitted change, including any written after the refusal, and the `fix` is `layerfs workspace commit <workspace> && layerfs workspace unmount <workspace> --discard --force`, which keeps the changes made until the Commit (only the forced unmount when the call had `--discard`). Over FUSE the kernel refuses a forced detach while the holder lives (`Failed`, the Workspace stays mounted), and one forced attempt on a connection with no abort control (fusectl not mounted, `force:capability`) leaves the Workspace `Retained`, refusing every later unmount; so the message says to stop the holder and unmount again, and the `fix` names no `--force`: `layerfs workspace commit <workspace> # keeps the changes; once that process has stopped: layerfs workspace unmount <workspace>` (`layerfs workspace unmount <workspace> --discard # once that process has stopped` when the call had `--discard`) |
-| `Failed` | a `--writeback` Workspace without `--discard`: writing out failed (`phase: unmount:drain`), or a write refused at write-out has not yet refused a Commit (`phase: unmount:writeback`; its `fix` names `workspace commit`, which reports it once so that the unmount can follow, and `unmount --discard`, which drops it). A Workspace on a Mac host without `--discard`: the Mac's client did not write back what it holds, given up after 60 s (`phase: unmount:flush`; its `fix` names the same unmount once no program writes there, and `workspace commit` followed by `unmount --discard` when that is refused too). The Workspace stays mounted and the next call is sent again |
-| `Unknown` | the worker's answer was lost, or with `--force` a command's cancel was not confirmed (`running`): call `unmount` again, a recorded outcome is answered as it was. Or an earlier Commit's custody is unresolved (`detail.phase` `admission` or `force:custody`): nothing was unmounted; `workspace commit` runs its resolution |
+| `Busy` | without `--force`, commands run (foreground or detached background descendants; `running`, the exec ids; for a named Workspace a `fix` of `layerfs workspace cancel <sandbox>:<name>`); another unmount or Commit is in progress (with `--force`, an active Commit returns `Busy` without cancelling running commands); a process holds the mount (`detail.phase` `unmount:kernel`; the message keeps what the operating system said, without the advice macOS `umount` adds to use `diskutil`). On both Linux (FUSE) and macOS (`macos-host`, NFS), `--force` ends the Workspace and leaves external holders running while dropping uncommitted changes (including any written after the refusal); the `fix` is `layerfs workspace commit <workspace> && layerfs workspace unmount <workspace> --discard --force`, which keeps changes made until the Commit (or only the forced unmount when the call had `--discard`; [`send.rs`](../../../../control/crates/layerfs-workspace/src/route/send.rs) `held_fix`) |
+| `Failed` | a `--writeback` Workspace without `--discard`: writing out failed (`phase: unmount:drain`), or a write refused at write-out has not yet refused a Commit (`phase: unmount:writeback`; its `fix` names `workspace commit`, which reports it once so that the unmount can follow, and `unmount --discard`, which drops it). A Workspace on a Mac host without `--discard`: the Mac's client did not write back what it holds, given up after 60 s (`phase: unmount:flush`; its `fix` names the same unmount once no program writes there, and `workspace commit` followed by `unmount --discard` when that is refused too). A FUSE mount that remained listed in `/proc/self/mountinfo` after detach (`phase: unmount:still_mounted`; message says `"still mounted"` and names a manual `umount -l` or `fusermount3 -uz` command). In each case the Workspace stays mounted and the next call is sent again |
+| `Unknown` | the worker's answer was lost; or with `--force`, cancelling residual commands after daemon detach failed or could not be confirmed (`detail.phase` `unmount:commands`, `running`, preserving the daemon detach and Commit outcome): call `layerfs workspace unmount <workspace> --discard --force` again to retry command cleanup without re-dialling the daemon. Or, without `--force`, an earlier Commit's custody is unresolved (`detail.phase` `admission`): nothing was unmounted; `workspace commit` runs its resolution |
 
 ```console
 $ layerfs workspace unmount tests:agent
@@ -799,9 +801,9 @@ overlay failed for good is `broken`, `reason: failed`, with
 cause. A Commit or an unmount without `--discard` or `--force` of it is
 refused `Failed` (`detail: {phase: "workspace:broken", broken: true, cause}`,
 "Workspace broken: <cause>; uncommitted changes are lost; unmount it with
---discard --force and mount a new Workspace", with that `fix`). A stopped
-FUSE mount whose request the daemon retains still stops a forced unmount
-at `Requests` until the unmount unification (#469 steps 6–7). The long form adds
+--discard --force and mount a new Workspace", with that `fix`). A forced
+unmount ends a broken FUSE Workspace directly (detaching lazily and handing
+off any lingering worker cleanup to a background thread, #469 steps 6–7). The long form adds
 `branch`, `commit`, `base_layer`,
 `branch_head`, `activity`, `overlay` (`{inode_count, entry_count}`),
 `pending_merge` and `writeback` (whether the mount's negotiated kernel

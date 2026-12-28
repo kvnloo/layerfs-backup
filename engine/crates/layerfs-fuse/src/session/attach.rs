@@ -1,7 +1,6 @@
 //! One attach attempt: direct mount, handshake and all-loop serving evidence.
 use super::state::{
-    AttachFailure, AttachPhase, AttachRemainder, DetachAttempt, KernelSession, SessionConfig,
-    RECEIVE_LOOPS,
+    AttachFailure, AttachPhase, AttachRemainder, KernelSession, SessionConfig, RECEIVE_LOOPS,
 };
 use crate::{
     attributes::Identity,
@@ -114,7 +113,7 @@ impl KernelSession {
             entry: None,
             abort: None,
             aborted: Arc::default(),
-            forced_detach: DetachAttempt::NotAttempted,
+            forced_attempted: false,
             monitor: None,
             owner: None,
             watcher: None,
@@ -194,25 +193,11 @@ impl KernelSession {
         session.entry = Some(entry);
         Ok(session)
     }
-    /// The mount exists: one detach attempt, then the ordinary complete drain.
-    fn abandon(mut self, phase: AttachPhase, cause: io::Error) -> Box<AttachFailure> {
-        let remainder = match self.detach() {
-            Ok(super::Detach::Detached) => match self.drain() {
-                Ok(drained) => AttachRemainder::Disposed(Some(drained)),
-                Err(undrained) => AttachRemainder::Retained(undrained),
-            },
-            Ok(super::Detach::Busy) | Err(_) => {
-                AttachRemainder::Retained(Box::new(super::Undrained {
-                    loops: self.monitor.as_ref().map(SessionMonitor::snapshot),
-                    failed_demands: self.fence.failed_demands(),
-                    session: self,
-                    stage: super::DrainStage::Detach,
-                    work: None,
-                    lane: None,
-                    panic: None,
-                    forced: None,
-                }))
-            }
+    /// The mount exists: abort, lazy detach, and bounded local cleanup.
+    fn abandon(self, phase: AttachPhase, cause: io::Error) -> Box<AttachFailure> {
+        let remainder = match self.force_unmount() {
+            Ok(drained) => AttachRemainder::Disposed(Some(drained)),
+            Err(still_mounted) => AttachRemainder::StillMounted(still_mounted),
         };
         Box::new(AttachFailure {
             phase,

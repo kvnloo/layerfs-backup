@@ -86,16 +86,31 @@ impl BoundWorkspace {
     /// is released (or marked uncertain) even when pool close fails (#776 G5,
     /// #768 review). Nothing with an unknown outcome is sent again.
     pub fn close(&self) -> Result<(), crate::store::CloseError> {
-        layerfs_persistence::one_call(|| self.close_once(false, release_or_mark))
+        layerfs_persistence::one_call(|| self.close_once(false, release_or_mark, true))
+    }
+    /// Logical Close and `gc_intent` release without waiting on an in-flight
+    /// Store read; the background thread finishes [`Self::finish_reader_close`].
+    pub fn close_detached(&self) -> Result<(), crate::store::CloseError> {
+        layerfs_persistence::one_call(|| self.close_once(false, release_or_mark, false))
+    }
+    /// Finishes closing this Workspace's reader pool token after an
+    /// asynchronous worker drain (`PendingCleanup::finish`).
+    pub fn finish_reader_close(&self) -> Result<(), Arc<PortError>> {
+        self.store.close_reader(self.identity)
     }
     /// [`Self::close`] of a call's private Workspace once the call is over: no
     /// mount and no other call can use it, so it gives everything back even
     /// when its overlay fails to close, and then reports that failure. The
     /// caller retires the overlay, and says how the intent is released.
     pub(crate) fn close_private(&self, release: Release) -> Result<(), crate::store::CloseError> {
-        layerfs_persistence::one_call(|| self.close_once(true, release))
+        layerfs_persistence::one_call(|| self.close_once(true, release, true))
     }
-    fn close_once(&self, private: bool, release: Release) -> Result<(), crate::store::CloseError> {
+    fn close_once(
+        &self,
+        private: bool,
+        release: Release,
+        wait_reader: bool,
+    ) -> Result<(), crate::store::CloseError> {
         let mut overlay = self.owner.close(self.route());
         // A broken Workspace refuses its logical close, and nothing can use it
         // again: it is given back as a private one is, and its file goes when
@@ -117,7 +132,12 @@ impl BoundWorkspace {
             admitted.store(false, Ordering::Release);
         }
         self.producer.hand_to(&self.store.idle_producer);
-        let reader = self.store.close_reader(self.identity);
+        let reader = if wait_reader {
+            self.store.close_reader(self.identity)
+        } else {
+            self.store.start_close_reader(self.identity);
+            Ok(())
+        };
         let intent = match self.gc_op {
             Some(op) => release(self.store.history(), &op),
             None => Ok(()),

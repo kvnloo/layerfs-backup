@@ -701,9 +701,8 @@ fn a_definite_commit_failure_whose_capture_is_not_resolved_answers_unknown() {
             Err(CommitError::Storage(layerfs_storage::StorageError::Busy))
         })
         .unwrap();
-        // The status probe and one ForceUnmount per relinquish flag: neither
-        // enters a constructor, and both are refused before any effect.
-        for _ in 0..3 {
+        // The status probe and one ForceUnmount: neither enters a constructor.
+        for _ in 0..2 {
             drop(
                 serve::serve_one(&service, connection, |_, _, _| {
                     unreachable!("unresolved constructor cannot enter")
@@ -742,24 +741,25 @@ fn a_definite_commit_failure_whose_capture_is_not_resolved_answers_unknown() {
     assert_eq!(observed.activity, Activity::Uncertain);
     assert_eq!(observed.binding, binding);
     assert!(observed.published.is_none());
-    // With no connection Force has no exit either, flag or not (plan D10):
-    // the logical Close cannot carry unknown Commit custody, so both flags
-    // are refused at the custody gate before any effect.
-    for relinquish_unknown in [false, true] {
-        match client
-            .call(Request::ForceUnmount {
-                token,
-                relinquish_unknown,
-            })
-            .unwrap()
-        {
-            Reply::Refused(value) => {
-                assert_eq!(value.code, ControlCode::Unknown, "{value:?}");
-                assert_eq!(value.phase, "force:custody");
-                assert!(value.published.is_none() && value.moved.is_none());
-            }
-            other => panic!("{other:?}"),
+    // #469: ForceUnmount never refuses with `force:custody`; here `f.owner`
+    // was stopped above, so admission proceeds straight to `close` and reports
+    // the stopped owner (`force:close`) rather than `force:custody`.
+    match client
+        .call(Request::ForceUnmount {
+            token,
+            relinquish_unknown: false,
+        })
+        .unwrap()
+    {
+        Reply::Refused(refusal) => {
+            assert_eq!(refusal.code, ControlCode::Failed, "{refusal:?}");
+            assert_eq!(refusal.phase, "force:close", "{refusal:?}");
+            assert!(
+                refusal.detail.contains("Stopped"),
+                "expected stopped owner detail, got {refusal:?}"
+            );
         }
+        other => panic!("expected Refused(Failed, force:close), got {other:?}"),
     }
     let original = worker.join();
     let failed = match &original.outcome {
@@ -774,7 +774,7 @@ fn a_definite_commit_failure_whose_capture_is_not_resolved_answers_unknown() {
     assert!(!failed.locally_settled && failed.published.is_none());
     assert!(failed.capture.is_some() && failed.namespace.is_none());
     println!(
-        "CONTROL_UNRESOLVED original_error={:?} locally_settled={} local_done={} local_error={:?} published=None reply_code={:?} reply_phase={} registry={:?} force_unattached=Unknown/force:custody",
+        "CONTROL_UNRESOLVED original_error={:?} locally_settled={} local_done={} local_error={:?} published=None reply_code={:?} reply_phase={} registry={:?} force_unattached=Refused(Failed,force:close)",
         failed.error,
         failed.locally_settled,
         failed.locally_settled,

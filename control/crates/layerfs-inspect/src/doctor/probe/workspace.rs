@@ -53,9 +53,9 @@ const NO_FIX_BROKEN: &str = "the discarding forced unmount loses uncommitted cha
                              doctor does not run it automatically: run `layerfs workspace \
                              unmount <ws> --discard --force` by hand";
 /// Why none is given for retained custody.
-const NO_FIX_CUSTODY: &str = "no call gives up custody: `workspace unmount --discard --force` is \
-                              refused while its daemon retains it \
-                              (Ephemeral-AI-Lab/layerfs#747)";
+const NO_FIX_CUSTODY: &str = "giving up Commit custody drops uncommitted changes, so the doctor \
+                              does not run it automatically (Ephemeral-AI-Lab/layerfs#747): run \
+                              `layerfs workspace unmount <ws> --discard --force` by hand";
 
 /// One row of a daemon's Workspace list.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -430,6 +430,25 @@ pub fn reopen_environment(host: &Host) -> Result<Sandbox> {
 /// the ordinary admission wait for an operation, a read's short bound for
 /// a read.
 pub fn reopen(host: &Host, store: &str, wait: std::time::Duration) -> Result<Arc<SandboxState>> {
+    reopen_with(host, store, wait, true)
+}
+
+/// [`reopen`] without running the initial `status(token)` refresh across Workspaces.
+/// Forced unmount uses this so an active Commit cannot stall before daemon admission.
+pub fn reopen_unrefreshed(
+    host: &Host,
+    store: &str,
+    wait: std::time::Duration,
+) -> Result<Arc<SandboxState>> {
+    reopen_with(host, store, wait, false)
+}
+
+fn reopen_with(
+    host: &Host,
+    store: &str,
+    wait: std::time::Duration,
+    should_refresh: bool,
+) -> Result<Arc<SandboxState>> {
     let id = host.sandbox()?;
     let directory = sandbox_dir(host)?;
     let Some(environment) = started(&directory)? else {
@@ -503,7 +522,9 @@ pub fn reopen(host: &Host, store: &str, wait: std::time::Duration) -> Result<Arc
         controls: crate::route::daemon::channel::pool::Controls::new(control, dial),
         mounts: Default::default(),
     });
-    refresh_within(&state, wait)?;
+    if should_refresh {
+        refresh_within(&state, wait)?;
+    }
     Ok(state)
 }
 /// The command identity a Sandbox record names: a native Sandbox's is the
@@ -563,8 +584,8 @@ pub fn refresh_except_within(
             continue;
         }
         let token = token_of(&value)?;
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let status = match workspace(&mut *state.controls.lend_within(remaining)?).status(token) {
+        let (mut control, _fence) = crate::record::reopen::lend_fenced(&state.controls, deadline)?;
+        let status = match workspace(&mut *control).status(token) {
             Ok(status) => status,
             // The daemon no longer owns this entry. It is the one fact a
             // terminal call may act on (#538); the owner removes the record.

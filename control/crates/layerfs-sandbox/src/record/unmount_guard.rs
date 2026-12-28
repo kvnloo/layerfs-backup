@@ -278,6 +278,11 @@ pub fn terminalize_missing(state: &SandboxState, path: &str) -> Result<bool, Sdk
                 }
             }
         }
+        if commands_pending(&value) {
+            // Daemon detached the Workspace, but residual exec commands are
+            // still unconfirmed: keep the record so `--force` can retry settle.
+            continue;
+        }
         if value.get_text("state") != Some("Unmounted") {
             let started = value.get_int("startedMs").unwrap_or_else(millis);
             let forced = value
@@ -458,10 +463,26 @@ pub fn retryable(value: &SdkValue) -> bool {
         && detail("abort") == Some("Written")
         && matches!(detail("detach"), Some("Busy" | "Failed"))
 }
+/// Phase recorded when the daemon already detached a Workspace on `--force`,
+/// but cancelling residual exec commands failed or was not confirmed.
+pub const COMMANDS_PHASE: &str = "unmount:commands";
+/// Record stage for [`COMMANDS_PHASE`].
+const COMMANDS_STAGE: &str = "Commands";
+/// Retained unmount record whose daemon detach succeeded while residual
+/// commands remain unconfirmed; a later `--force` retries `settle` directly.
+pub fn commands_pending(value: &SdkValue) -> bool {
+    value.get_text("state") == Some("Retained")
+        && value.get_int("v") == Some(VERSION)
+        && value.get_text("stage") == Some(COMMANDS_STAGE)
+        && value
+            .get("detail")
+            .and_then(|detail| detail.get_text("phase"))
+            == Some(COMMANDS_PHASE)
+}
 /// Whether an unmount (`force` when forced) is sent for a Workspace that
 /// has a terminal record `value`, instead of answering that record.
 pub fn admits(value: &SdkValue, force: bool) -> bool {
-    retryable(value) || (force && forceable(value))
+    retryable(value) || (force && (forceable(value) || commands_pending(value)))
 }
 
 /// Called under the Sandbox guard, after all before-effect checks.
@@ -512,17 +533,8 @@ fn restore(attempt: &Attempt) -> Result<(), SdkRefusal> {
         None => std::fs::remove_file(&attempt.path).map_err(failed),
     }
 }
-/// The daemon's phases of a refusal before any teardown effect: a writeback
-/// mount's drain or its unreported write-out failure, an NFS client that
-/// could not be asked for its held writes, an operation not
-/// admitted (`admission`, which includes retained Commit custody its one
-/// resolution did not settle), a forced unmount refused for that custody or
-/// before its admission/capability, a logical Close the caller can still
-/// retry (`force:close`, only a pre-detach entry), and the registry lock
-/// itself (`registry`, a poison after the status probe). The Workspace
-/// stays as it was; the next call must reach the daemon. An unmount of a broken
-/// Workspace without `--discard`/`--force` is before any effect
-/// (`workspace:broken`); `force:detached` is post-detach and becomes the terminal.
+/// Daemon refusal phases made before any teardown effect, leaving the
+/// Workspace mounted and unchanged so a later call still reaches the daemon.
 const BEFORE_EFFECT: [&str; 10] = [
     "workspace:broken",
     "unmount:drain",
@@ -535,6 +547,9 @@ const BEFORE_EFFECT: [&str; 10] = [
     "force:close",
     "registry",
 ];
+/// Detach left the mount in `/proc/self/mountinfo` (after abort/stop on
+/// `--force`); the daemon marks it broken and admits a later `--force`.
+const STILL_MOUNTED: &str = "unmount:still_mounted";
 /// An answer that left the Workspace as it was.
 fn unchanged(error: &SdkRefusal) -> bool {
     matches!(error.code.as_str(), "Busy" | "Dirty")
@@ -586,6 +601,12 @@ pub fn finish(
             terminal(attempt, path)?;
             return Ok(true);
         }
+        // Detach left the mount listed (after abort/stop on `--force`); keep
+        // the prior record so a later `--force` still reaches the daemon.
+        if error.detail.get_text("phase") == Some(STILL_MOUNTED) {
+            restore(attempt)?;
+            return Ok(false);
+        }
         // A refusal before any effect, or an unanswered pre-depart attempt,
         // leaves the Workspace as it was: its prior record (with its
         // retryable facts, when it had them) answers the next call.
@@ -631,6 +652,34 @@ pub fn finish(
 }
 pub fn cancel(attempt: &Attempt) -> Result<(), SdkRefusal> {
     restore(attempt)
+}
+/// Records an unconfirmed post-detach command cancellation under the held
+/// Workspace lease so a subsequent `--force` retries command cleanup directly
+/// without re-dialling the daemon.
+pub fn record_commands_pending(
+    attempt: &Attempt,
+    path: &str,
+    refusal: &SdkRefusal,
+) -> Result<(), SdkRefusal> {
+    layerfs_store::data::project::record::discovery::save(
+        &attempt.path,
+        SdkValue::map([
+            ("v", SdkValue::Int(VERSION)),
+            ("state", SdkValue::text("Retained")),
+            ("startedMs", SdkValue::Int(attempt.started)),
+            ("path", SdkValue::text(path)),
+            ("forced", SdkValue::Bool(attempt.forced)),
+            ("stage", SdkValue::text(COMMANDS_STAGE)),
+            ("code", SdkValue::text(&refusal.code)),
+            ("message", SdkValue::text(&refusal.message)),
+            ("detail", refusal.detail.clone()),
+        ]),
+    )
+}
+/// Publishes the terminal `Unmounted` record once retried command cleanup
+/// succeeds.
+pub fn finish_commands_cleaned(attempt: &Attempt, path: &str) -> Result<(), SdkRefusal> {
+    terminal(attempt, path)
 }
 pub fn cleanup_failure(mut outcome: Outcome, error: SdkRefusal) -> Outcome {
     // Do not replace a known daemon success with a cleanup Busy/Failed.

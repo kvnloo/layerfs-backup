@@ -48,18 +48,6 @@ impl Service {
     /// Refuses uncommitted changes with their paths unless `discard`.
     pub(crate) fn unmount(&self, control: UnmountControl) -> Result<Success, Failure> {
         let token = control.token;
-        // A forced detach the kernel refused `EBUSY` is asked again before
-        // the retained custody would answer: its holder may be gone (#538).
-        #[cfg(target_os = "linux")]
-        if let Some(retry) = self.take_retryable(token)? {
-            let mut custody = CustodyGuard::arm(self, token);
-            let _hold = self.hold_maintenance(token);
-            let outcome = self
-                .retry_detach(token, retry)
-                .and_then(|retried| self.unmount_retried(token, retried));
-            custody.disarm();
-            return outcome;
-        }
         if !control.discard {
             // A broken Workspace has lost its changes: only a discarding or
             // forced unmount ends it.
@@ -159,12 +147,8 @@ impl Service {
     ) -> Result<(Arc<BoundWorkspace>, Departure, Activity, CommitKnowledge), Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
-        // Retained custody answers before ordinary activity admission.
+        // Retained NFS custody answers before ordinary activity admission.
         if let Kernel::ExportKept(kept) = &value.kernel {
-            return Err(Failure::Retained(Box::new(kept.custody(token))));
-        }
-        #[cfg(target_os = "linux")]
-        if let Kernel::Retained(kept) = &value.kernel {
             return Err(Failure::Retained(Box::new(kept.custody(token))));
         }
         let published = value.activity == Activity::LocalFailure && value.published.is_some();
@@ -250,7 +234,7 @@ impl Service {
         )
     }
     /// The one logical Close. Acknowledged, it hands back its completion with
-    /// the receipts it was given; otherwise the entry keeps them.
+    /// the receipts it was given; otherwise the entry records the failure.
     pub(crate) fn closed(
         &self,
         token: WorkspaceToken,
@@ -260,25 +244,39 @@ impl Service {
         detached: bool,
         commit: &CommitKnowledge,
     ) -> Result<Receipt, Failure> {
-        #[cfg(target_os = "linux")]
-        let mut kernel_guard = kernel.map(|drained| {
-            super::kernel_detach::DrainedGuard::new(
-                self,
-                token,
-                layerfs_protocol::daemon::TeardownStage::Close,
-                drained,
-                forced.as_ref(),
-                commit,
-            )
-        });
-        let result = workspace.close();
-        #[cfg(target_os = "linux")]
-        let kernel = kernel_guard
-            .as_mut()
-            .map(super::kernel_detach::DrainedGuard::disarm);
-        #[cfg(target_os = "linux")]
-        drop(kernel_guard);
-        match result {
+        self.closed_with_reader_wait(token, workspace, kernel, forced, detached, commit, true)
+    }
+    /// Logical Close and `gc_intent` release for a detached mount whose
+    /// residual FUSE worker is still blocked in a Store read (reader pool
+    /// close finishes on the background cleanup thread).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn closed_detached(
+        &self,
+        token: WorkspaceToken,
+        workspace: &BoundWorkspace,
+        kernel: Receipt,
+        forced: Option<ForcedFacts>,
+        detached: bool,
+        commit: &CommitKnowledge,
+    ) -> Result<Receipt, Failure> {
+        self.closed_with_reader_wait(token, workspace, kernel, forced, detached, commit, false)
+    }
+    fn closed_with_reader_wait(
+        &self,
+        token: WorkspaceToken,
+        workspace: &BoundWorkspace,
+        kernel: Receipt,
+        forced: Option<ForcedFacts>,
+        detached: bool,
+        commit: &CommitKnowledge,
+        wait_reader: bool,
+    ) -> Result<Receipt, Failure> {
+        let outcome = if wait_reader {
+            workspace.close()
+        } else {
+            workspace.close_detached()
+        };
+        match outcome {
             Ok(()) => Ok(kernel),
             Err(error) => {
                 let failure = match error {
@@ -327,32 +325,23 @@ impl Service {
         Ok(success)
     }
     /// Close was not acknowledged. Without a connection the entry returns to
-    /// its prior usable state; after a detach it keeps the exact custody.
+    /// its prior usable state; after a detach its kernel slot is cleared so a
+    /// subsequent forced close can still finish it.
     fn unclosed(
         &self,
         token: WorkspaceToken,
         failure: Failure,
-        kernel: Receipt,
-        forced: Option<ForcedFacts>,
+        _kernel: Receipt,
+        _forced: Option<ForcedFacts>,
         detached: bool,
         commit: &CommitKnowledge,
     ) -> Failure {
-        #[cfg(target_os = "linux")]
-        if kernel.is_some() {
-            let detail = super::kernel_detach::commit_detail(commit, failure.wire().detail);
-            return self.retain(
-                token,
-                layerfs_protocol::daemon::TeardownStage::Close,
-                detail,
-                None,
-                Box::new((failure, kernel)),
-                forced,
-            );
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (kernel, forced);
         if let Ok(mut entries) = self.entries.lock() {
             if let Ok(binding) = bound_mut(&mut entries, token) {
+                if detached {
+                    binding.kernel = Kernel::Unattached;
+                    binding.target = None;
+                }
                 // A failure releasing the mount says nothing about the
                 // earlier Commit. A retry must report the original outcome.
                 binding.enter(match commit {

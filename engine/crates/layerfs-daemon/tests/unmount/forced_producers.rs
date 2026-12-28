@@ -854,7 +854,6 @@ struct Custody {
     token: WorkspaceToken,
     directory: String,
     connection: fusectl::Connection,
-    readme: Vec<u8>,
 }
 impl Custody {
     /// The mount's guard is returned second so that it is dropped first.
@@ -868,7 +867,7 @@ impl Custody {
             &bash_in(COMMAND, mount, CHANGES),
             "changes by externally launched bash",
         );
-        let readme = fs::read(mount.join("README.md")).unwrap();
+        let _ = fs::read(mount.join("README.md")).unwrap();
         fx.quiet(ready.token);
         assert_eq!(fx.harness.status(ready.token).activity, Activity::Idle);
         (
@@ -877,7 +876,6 @@ impl Custody {
                 token: ready.token,
                 directory: ready.directory,
                 connection,
-                readme,
             },
             guard,
         )
@@ -937,57 +935,15 @@ fn fp32_unknown_commit_custody_is_forced_only_when_relinquished_and_stays_unknow
     let kept = fx.harness.status(token);
     assert_eq!(kept.activity, Activity::Uncertain);
     assert!(kept.published.is_none());
-    let kept_row = row(&case.directory).expect("mount row");
 
-    // Without the flag: refused before any effect.
-    let refusal = refused(fx.harness.try_force(token, false), name);
-    let after = fx.harness.status(token);
-    let kernel_block = after.kernel.as_ref().unwrap();
-    let after_row = row(&case.directory);
-    checks.that(
-        refusal == (ControlCode::Unknown, "force:custody", true),
-        || format!("{name}: Force without the flag answered {refusal:?}"),
-    );
-    checks.that(
-        after.activity == Activity::Uncertain
-            && after.epoch == kept.epoch
-            && after.published.is_none()
-            && kernel_block.phase == MountPhase::Ready
-            && !kernel_block.detached
-            && after_row.as_deref() == Some(kept_row.as_str())
-            && case.connection.exists(),
-        || {
-            format!(
-                "{name}: the refused Force had an effect: activity {:?}, epoch {} -> {}, phase {:?}, row {after_row:?}",
-                after.activity, kept.epoch, after.epoch, kernel_block.phase
-            )
-        },
-    );
-    let served = serves(
-        Path::new(&case.directory),
-        &case.readme,
-        "after the refusal",
-    );
-    checks.that(served.is_ok(), || {
-        format!("{name}: the mount did not serve after the refusal: {served:?}")
-    });
-    println!(
-        "{name} without_flag: refusal={refusal:?} activity={:?} epoch_unchanged={} kernel_phase={:?} mount_row=unchanged:{} own_connection={} mount_serves={served:?}",
-        after.activity,
-        after.epoch == kept.epoch,
-        kernel_block.phase,
-        after_row.as_deref() == Some(kept_row.as_str()),
-        case.connection.exists()
-    );
-
-    // With the flag: closed, still Unknown, the engine custody still held.
-    fx.quiet(token);
-    let (outcome, done) = forced(name, &fx.harness, token, true);
+    // #469: ForceUnmount never refuses with `force:custody`, even with
+    // `relinquish_unknown: false`; it unmounts and preserves `CommitKnowledge::Unknown`.
+    let (outcome, done) = forced(name, &fx.harness, token, false);
     checks.that(
         completed(&outcome, &done)
             && outcome.facts.commit == CommitKnowledge::Unknown
             && outcome.cleanup == ForcedCleanup::Held,
-        || format!("{name}: Force with relinquish_unknown: {outcome:?}"),
+        || format!("{name}: Force without relinquish_unknown: {outcome:?}"),
     );
     departed(&fx.harness, &case.directory, &case.connection, token);
     // The Force reply above observed the closed namespace Held while its

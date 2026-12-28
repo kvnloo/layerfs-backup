@@ -1,9 +1,7 @@
 //! Linux mount profile, first-party mount controls and negotiation facts.
 //!
-//! First-party device, direct mount, one plain detach and one abort write;
-//! or, for an ordinary user (host mode), one `fusermount3` mount and one
-//! plain `fusermount3 -u` ([`Mounting::User`]). Never a lazy path. Also the
-//! one control-filesystem mount a daemon makes when its container has none.
+//! Covers direct mount, plain/lazy detach, `fusermount3`, `/proc/self/mountinfo`
+//! verification, and `fusectl` abort controls.
 use fuser::{InitFlags, KernelConfig, Version};
 use nix::{
     errno::Errno,
@@ -122,6 +120,23 @@ pub(crate) fn detach(mounting: Mounting, target: &Path) -> Result<(), Errno> {
     match mounting {
         Mounting::Direct => umount2(target, MntFlags::empty()),
         Mounting::User => crate::fusermount::unmount(target),
+    }
+}
+/// Exactly one lazy detach attempt for forced teardown: `umount2(MNT_DETACH)`
+/// for direct mounts and bounded `fusermount3 -uz` for user mounts. Single
+/// attempt; never retried.
+pub(crate) fn detach_lazy(mounting: Mounting, target: &Path) -> Result<(), Errno> {
+    match mounting {
+        Mounting::Direct => umount2(target, MntFlags::MNT_DETACH),
+        Mounting::User => crate::fusermount::unmount_lazy(target),
+    }
+}
+/// Whether `/proc/self/mountinfo` still lists this product's mount at `target`.
+pub(crate) fn is_ours_mounted(target: &Path) -> io::Result<bool> {
+    match mount_entry(target) {
+        Ok(entry) => Ok(ours(&entry)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 /// Reads the topmost entry mounted at exactly this path. It issues no request

@@ -556,7 +556,7 @@ pub fn broken_fix(refusal: SdkRefusal, ws: &str) -> SdkRefusal {
 /// process that holds the mount (`Busy` at phase `unmount:kernel`): see
 /// [`held_fix`]. `discard` is whether the refused call discarded; `nfs`
 /// whether the Workspace's Sandbox serves it over NFS (its record's route).
-pub fn unmount_fix(refusal: SdkRefusal, ws: &str, discard: bool, nfs: bool) -> SdkRefusal {
+pub fn unmount_fix(refusal: SdkRefusal, ws: &str, discard: bool, _nfs: bool) -> SdkRefusal {
     let refusal = broken_fix(refusal, ws);
     let ws = shell_word(ws);
     let commit = format!("layerfs workspace commit {ws}");
@@ -578,44 +578,37 @@ pub fn unmount_fix(refusal: SdkRefusal, ws: &str, discard: bool, nfs: bool) -> S
             );
             with_fix(refusal, fix)
         }
-        Some("unmount:kernel") if refusal.code == "Busy" => held_fix(refusal, &ws, discard, nfs),
+        Some("unmount:kernel") if refusal.code == "Busy" => held_fix(refusal, &ws, discard),
+        Some("unmount:still_mounted") => with_fix(
+            refusal,
+            format!(
+                "layerfs workspace unmount {ws} --discard --force # after detaching the mount \
+                 manually (umount -l <mount> or fusermount3 -uz <mount>)"
+            ),
+        ),
+        Some("unmount:commands") => with_fix(
+            refusal,
+            format!("layerfs workspace unmount {ws} --discard --force"),
+        ),
         _ => refusal,
     }
 }
 
 /// A Workspace a process holds, with its `fix`; `ws` is already a shell
-/// word. Over NFS (macOS) one forced client unmount ends the Workspace and
-/// leaves the holder running; it drops uncommitted changes with no `Dirty`
-/// check, also ones the holder writes after this refusal, so the fix always
-/// names `--discard --force`, after the Commit that keeps the changes when
-/// the call did not discard. Over FUSE the kernel refuses the forced detach
-/// while the holder lives, and without an abort control the forced attempt
-/// keeps the Workspace retained, so the fix names no `--force`: commit to
-/// keep the changes, stop the holder, then unmount.
-fn held_fix(mut refusal: SdkRefusal, ws: &str, discard: bool, nfs: bool) -> SdkRefusal {
+/// word. Both Linux FUSE (abort + lazy detach) and macOS NFS end the
+/// Workspace on `--discard --force`, leaving the holding process running and
+/// dropping uncommitted changes, including any written after this refusal.
+fn held_fix(mut refusal: SdkRefusal, ws: &str, discard: bool) -> SdkRefusal {
     let commit = format!("layerfs workspace commit {ws}");
-    if nfs {
-        refusal.message.push_str(
-            "; a forced unmount ends the Workspace, leaves the holding process running \
-             and drops every uncommitted change, including any written after this refusal",
-        );
-        let force = format!("layerfs workspace unmount {ws} --discard --force");
-        return match discard {
-            true => with_fix(refusal, force),
-            false => with_fix(refusal, format!("{commit} && {force}")),
-        };
-    }
     refusal.message.push_str(
-        "; stop the process that holds the mount (an open file, a shell in its folder), \
-         then unmount again: a forced unmount cannot end the Workspace while it runs",
+        "; a forced unmount ends the Workspace, leaves the holding process running \
+         and drops every uncommitted change, including any written after this refusal",
     );
-    let fix = match discard {
-        true => format!("layerfs workspace unmount {ws} --discard # once that process has stopped"),
-        false => format!(
-            "{commit} # keeps the changes; once that process has stopped: layerfs workspace unmount {ws}"
-        ),
-    };
-    with_fix(refusal, fix)
+    let force = format!("layerfs workspace unmount {ws} --discard --force");
+    match discard {
+        true => with_fix(refusal, force),
+        false => with_fix(refusal, format!("{commit} && {force}")),
+    }
 }
 
 /// `workspace.unmount`: the Workspace's terminal unmount.

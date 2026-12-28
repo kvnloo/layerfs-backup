@@ -6,7 +6,7 @@ use super::{
         registry::{attachable, bound_mut, CustodyGuard},
         Failure, Service, Success,
     },
-    dispatcher::{ready, stage, Attached, Evidence, Kept, KernelServing},
+    dispatcher::{ready, Attached, KernelServing},
 };
 use layerfs_fuse::{
     attributes::Identity,
@@ -16,7 +16,7 @@ use layerfs_fuse::{
 };
 use layerfs_overlay::KernelMount;
 use layerfs_protocol::daemon::{
-    Activity, ControlCode, Reply, TeardownStage, WorkspaceToken, MOUNT_DIRECTORY_LIMIT,
+    Activity, ControlCode, Reply, WorkspaceToken, MOUNT_DIRECTORY_LIMIT,
 };
 use layerfs_store_service::store::BoundWorkspace;
 use std::sync::Arc;
@@ -25,10 +25,8 @@ use std::sync::Arc;
 enum Stop {
     /// No engine, request, kernel or directory owner of this attempt remains.
     Unattached(Failure),
-    /// The engine mount outcome is unknown: never a second attachment.
+    /// The engine mount or detach outcome is unknown: never a second attachment.
     Unknown(Failure),
-    /// A connection or engine owner could not be disposed and is kept.
-    Retained(Box<Kept>),
 }
 impl Service {
     /// Ready is acknowledged only after the kernel mount exists, the handshake
@@ -108,11 +106,6 @@ impl Service {
             Err(Stop::Unknown(failure)) => {
                 self.settle(token, Kernel::Attaching, Activity::Uncertain);
                 Err(failure)
-            }
-            Err(Stop::Retained(kept)) => {
-                let custody_reply = kept.custody(token);
-                self.settle(token, Kernel::Retained(kept), Activity::Uncertain);
-                Err(Failure::Retained(Box::new(custody_reply)))
             }
         };
         custody.disarm();
@@ -245,43 +238,51 @@ impl Service {
                 gid: config.command_gid,
             },
         );
-        let failure = match attached {
+        let mut failure = match attached {
             Ok(session) => {
                 return match ready(token, text, &session) {
                     Some(ready) => Ok(Attached { session, ready }),
-                    // A serving session always recorded both receipts; keep the
-                    // owner rather than guess if that invariant is ever broken.
-                    None => Err(Stop::Retained(Box::new(Kept {
-                        ready: None,
-                        stage: TeardownStage::Detach,
-                        detail: "serving session without negotiation receipt".into(),
-                        observer: Some(session.observer()),
-                        evidence: Evidence::Other(Box::new(session)),
-                        forced: None,
-                    }))),
+                    None => {
+                        let _ = session.force_unmount();
+                        Err(self.unwind(
+                            workspace,
+                            mount,
+                            failed(
+                                ControlCode::Failed,
+                                "attach:receipt",
+                                "serving session without negotiation receipt".into(),
+                            ),
+                        ))
+                    }
                 };
             }
             Err(failure) => failure,
         };
         let detail = failure.to_string();
-        let kept = match &failure.remainder {
-            AttachRemainder::Retained(undrained) => {
-                Some((stage(undrained.stage), Some(undrained.session.observer())))
+        if let AttachRemainder::Disposed(Some(drained)) = &mut failure.remainder {
+            if let Some(pending) = drained.pending.take() {
+                let _ = std::thread::Builder::new()
+                    .name(format!("layerfs-attach-cleanup-{}", mount.owner_id()))
+                    .spawn(move || pending.finish());
             }
-            AttachRemainder::Unmounted { lane: Some(_), .. } => Some((TeardownStage::Lane, None)),
-            // A mount the helper may have left: kept, never guessed gone.
-            AttachRemainder::Helper { .. } => Some((TeardownStage::Detach, None)),
-            AttachRemainder::Unmounted { lane: None, .. } | AttachRemainder::Disposed(_) => None,
-        };
-        if let Some((stage, observer)) = kept {
-            return Err(Stop::Retained(Box::new(Kept {
-                ready: None,
-                stage,
-                detail,
-                observer,
-                evidence: Evidence::Other(Box::new((failure, mount))),
-                forced: None,
-            })));
+        }
+        match &failure.remainder {
+            AttachRemainder::StillMounted(still) => {
+                let detail = format!("{detail}; {still}");
+                return Err(Stop::Unknown(Failure::Kernel(Box::new(failed(
+                    ControlCode::Failed,
+                    "unmount:still_mounted",
+                    detail,
+                )))));
+            }
+            AttachRemainder::Helper { .. } | AttachRemainder::Unmounted { lane: Some(_), .. } => {
+                return Err(Stop::Unknown(Failure::Kernel(Box::new(failed(
+                    ControlCode::Failed,
+                    "attach:mount",
+                    detail,
+                )))));
+            }
+            AttachRemainder::Unmounted { lane: None, .. } | AttachRemainder::Disposed(_) => {}
         }
         let phase = if writeback && layerfs_fuse::mount::writeback_absent(&failure.cause) {
             "attach:writeback"
@@ -295,7 +296,7 @@ impl Service {
         Err(self.unwind(workspace, mount, refusal))
     }
     /// No connection or request owner of this attempt remains: release its engine owner
-    /// so the entry returns to Unattached. An unacknowledged release is kept.
+    /// so the entry returns to Unattached. An unacknowledged release stays Unknown.
     fn unwind(
         &self,
         workspace: &BoundWorkspace,
@@ -304,14 +305,7 @@ impl Service {
     ) -> Stop {
         match self.revoke_kernel(workspace, mount) {
             Ok(()) => Stop::Unattached(Failure::Kernel(Box::new(failure))),
-            other => Stop::Retained(Box::new(Kept {
-                ready: None,
-                stage: TeardownStage::Revoke,
-                detail: failure.detail.clone(),
-                observer: None,
-                evidence: Evidence::Other(Box::new((failure, mount, other))),
-                forced: None,
-            })),
+            Err(_) => Stop::Unknown(Failure::Kernel(Box::new(failure))),
         }
     }
 }

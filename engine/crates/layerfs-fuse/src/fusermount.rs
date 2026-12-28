@@ -202,14 +202,24 @@ fn finish(child: &mut Child, deadline: Instant) -> Result<ExitStatus, (String, b
     }
 }
 
-/// One plain `fusermount3 -u` (never `-z`), bounded as every helper run.
+/// One plain `fusermount3 -u`, bounded as every helper run.
 /// The helper reports the kernel's answer in words; they are mapped back
 /// to the errno they describe so `EBUSY` stays the reversible answer.
 /// Unrecognised words are `EIO` and a helper past its deadline
 /// `ETIMEDOUT`, with the helper's text on stderr of the daemon.
 pub(crate) fn unmount(target: &Path) -> Result<(), Errno> {
+    unmount_with(target, "-u")
+}
+
+/// One lazy `fusermount3 -uz` for forced teardown, bounded as every helper
+/// run. Single attempt; never retried.
+pub(crate) fn unmount_lazy(target: &Path) -> Result<(), Errno> {
+    unmount_with(target, "-uz")
+}
+
+fn unmount_with(target: &Path, flag: &str) -> Result<(), Errno> {
     let mut child = Command::new(HELPER)
-        .arg("-u")
+        .arg(flag)
         .arg("--")
         .arg(target)
         .stdin(Stdio::null())
